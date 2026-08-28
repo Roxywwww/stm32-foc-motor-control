@@ -15,10 +15,11 @@ extern TIM_HandleTypeDef htim8;
 #define ALIGN_ANGLE         1.5708f
 #define ALIGN_TIME_MS       1500U
 
-#define VELOCITY_KP         0.06f
-#define VELOCITY_KI         0.12f
-#define LPF_ALPHA           0.05f
-#define INTEGRAL_LIMIT      3.0f
+#define VELOCITY_KP         0.03f
+#define VELOCITY_KI         0.04f
+#define VELOCITY_LPF_TAU    0.010f
+#define INTEGRAL_LIMIT      1.5f
+#define TORQUE_LIMIT        3.0f
 
 static float last_angle = 0.0f;
 static float last_raw_angle = 0.0f;
@@ -33,6 +34,33 @@ static uint8_t encoder_initialized = 0U;
 static uint8_t sensor_ok = 0U;
 static uint8_t pwm_started = 0U;
 static uint8_t alignment_active = 0U;
+static uint32_t last_sample_cycle = 0U;
+
+static void reset_control_timing(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    last_sample_cycle = DWT->CYCCNT;
+}
+
+static float get_control_period(void)
+{
+    uint32_t current_cycle = DWT->CYCCNT;
+    uint32_t elapsed_cycles = current_cycle - last_sample_cycle;
+    float period;
+
+    last_sample_cycle = current_cycle;
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U ||
+        SystemCoreClock == 0U || elapsed_cycles == 0U) {
+        return (float)LOOP_PERIOD_MS / 1000.0f;
+    }
+
+    period = (float)elapsed_cycles / (float)SystemCoreClock;
+    if (period < 0.0002f || period > 0.0200f) {
+        period = (float)LOOP_PERIOD_MS / 1000.0f;
+    }
+    return period;
+}
 
 static void set_compare_raw(uint32_t channel_1,
                             uint32_t channel_2,
@@ -139,6 +167,7 @@ int foc_prepare(void)
     }
 
     last_angle = angle;
+    reset_control_timing();
     return 1;
 }
 
@@ -191,6 +220,7 @@ int foc_poll_alignment(void)
     last_angle = mech_zero;
     velocity_filtered = 0.0f;
     integral = 0.0f;
+    reset_control_timing();
     return 1;
 }
 
@@ -252,9 +282,13 @@ float velocityLoop(float target_velocity)
 {
     float angle;
     float delta_angle;
+    float control_period;
+    float filter_alpha;
     float velocity_raw;
     float error;
     float p_term;
+    float integral_candidate;
+    float unsaturated_torque;
     float torque;
 
     if (!read_encoder_sample(&angle)) {
@@ -263,31 +297,37 @@ float velocityLoop(float target_velocity)
     }
 
     delta_angle = angle - last_angle;
-    velocity_raw = delta_angle * 1000.0f / (float)LOOP_PERIOD_MS;
-    velocity_filtered = LPF_ALPHA * velocity_raw
-                      + (1.0f - LPF_ALPHA) * velocity_filtered;
+    control_period = get_control_period();
+    velocity_raw = delta_angle / control_period;
+    filter_alpha = control_period / (VELOCITY_LPF_TAU + control_period);
+    velocity_filtered = filter_alpha * velocity_raw
+                      + (1.0f - filter_alpha) * velocity_filtered;
     last_angle = angle;
 
     error = target_velocity - velocity_filtered;
-    if (error > -1.5f && error < 1.5f) {
-        error = 0.0f;
+    p_term = VELOCITY_KP * error;
+
+    integral_candidate = integral + VELOCITY_KI * error * control_period;
+    if (integral_candidate > INTEGRAL_LIMIT) {
+        integral_candidate = INTEGRAL_LIMIT;
+    }
+    if (integral_candidate < -INTEGRAL_LIMIT) {
+        integral_candidate = -INTEGRAL_LIMIT;
     }
 
-    p_term = VELOCITY_KP * error;
-    integral += VELOCITY_KI * error * ((float)LOOP_PERIOD_MS / 1000.0f);
-    if (integral > INTEGRAL_LIMIT) {
-        integral = INTEGRAL_LIMIT;
-    }
-    if (integral < -INTEGRAL_LIMIT) {
-        integral = -INTEGRAL_LIMIT;
+    unsaturated_torque = p_term + integral_candidate;
+    if ((unsaturated_torque < TORQUE_LIMIT && unsaturated_torque > -TORQUE_LIMIT) ||
+        (unsaturated_torque >= TORQUE_LIMIT && error < 0.0f) ||
+        (unsaturated_torque <= -TORQUE_LIMIT && error > 0.0f)) {
+        integral = integral_candidate;
     }
 
     torque = p_term + integral;
-    if (torque > 3.0f) {
-        torque = 3.0f;
+    if (torque > TORQUE_LIMIT) {
+        torque = TORQUE_LIMIT;
     }
-    if (torque < -3.0f) {
-        torque = -3.0f;
+    if (torque < -TORQUE_LIMIT) {
+        torque = -TORQUE_LIMIT;
     }
 
     set_torque(torque, angle);
