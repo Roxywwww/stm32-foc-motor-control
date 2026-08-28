@@ -1,44 +1,92 @@
 #include "my_foc_bridge.h"
 #include "main.h"
 #include <math.h>
-#include <stdio.h>
+#include <stdint.h>
 
 extern I2C_HandleTypeDef hi2c1;
 extern TIM_HandleTypeDef htim8;
 
+#define PWM_PERIOD         4199.0f
+#define _2PI               6.283185307f
+#define _PI                3.141592653f
+#define POLE_PAIRS          7
+#define VOLT_LIMIT          6.0f
+#define ALIGN_VOLTAGE       3.0f
+#define ALIGN_ANGLE         1.5708f
+#define ALIGN_TIME_MS       1500U
+
+#define VELOCITY_KP         0.06f
+#define VELOCITY_KI         0.12f
+#define LPF_ALPHA           0.05f
+#define INTEGRAL_LIMIT      3.0f
+
 static float last_angle = 0.0f;
-static float velocity_raw = 0.0f;
+static float last_raw_angle = 0.0f;
+static float current_angle = 0.0f;
 static float velocity_filtered = 0.0f;
 static float integral = 0.0f;
-static int32_t turn_count = 0;       
-static float last_raw_angle = 0.0f; 
-float zero_elec_offset = 0.0f;
+static float zero_elec_offset = 0.0f;
+static float pwm_percent = 0.0f;
+static int32_t turn_count = 0;
+static uint32_t alignment_started_at = 0U;
+static uint8_t encoder_initialized = 0U;
+static uint8_t sensor_ok = 0U;
+static uint8_t pwm_started = 0U;
+static uint8_t alignment_active = 0U;
 
-float debug_velocity = 0.0f;
-float debug_torque = 0.0f;
+static void set_compare_raw(uint32_t channel_1,
+                            uint32_t channel_2,
+                            uint32_t channel_3)
+{
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_1, channel_1);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, channel_2);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_3, channel_3);
+}
 
-#define PWM_PERIOD 4199.0f
-#define _2PI    6.283185307f
-#define _PI     3.141592653f     //速度环变量
-#define POLE_PAIRS 7
-#define VOLT_LIMIT 6.0f
+static void set_pwm_duty(float dc_a, float dc_b, float dc_c)
+{
+    float max_duty;
 
-#define VELOCITY_KP     0.06f
-#define VELOCITY_KI     0.12f
-#define LPF_ALPHA       0.05f    
-#define INTEGRAL_LIMIT  3.0f    //速度环参数
-#define LOOP_PERIOD_MS  1 
+    dc_a = (dc_a > 1.0f) ? 1.0f : ((dc_a < 0.0f) ? 0.0f : dc_a);
+    dc_b = (dc_b > 1.0f) ? 1.0f : ((dc_b < 0.0f) ? 0.0f : dc_b);
+    dc_c = (dc_c > 1.0f) ? 1.0f : ((dc_c < 0.0f) ? 0.0f : dc_c);
 
-float readEncoderAngle(void)
+    set_compare_raw((uint32_t)(PWM_PERIOD * dc_a),
+                    (uint32_t)(PWM_PERIOD * dc_b),
+                    (uint32_t)(PWM_PERIOD * dc_c));
+
+    max_duty = dc_a;
+    if (dc_b > max_duty) {
+        max_duty = dc_b;
+    }
+    if (dc_c > max_duty) {
+        max_duty = dc_c;
+    }
+    pwm_percent = max_duty * 100.0f;
+}
+
+static int read_encoder_sample(float *angle)
 {
     uint8_t data[2];
-    if (HAL_I2C_Mem_Read(&hi2c1, 0x36<<1, 0x0C, I2C_MEMADD_SIZE_8BIT, data, 2, 10) == HAL_OK) 
-    {
-        uint16_t raw = (data[0] << 8) | data[1];
-        float raw_angle = (float)raw / 4095.0f * _2PI;
+    uint16_t raw;
+    float raw_angle;
+    float delta;
 
-        float delta = raw_angle - last_raw_angle;
+    if (HAL_I2C_Mem_Read(&hi2c1, 0x36U << 1, 0x0CU,
+                         I2C_MEMADD_SIZE_8BIT, data, 2U, 10U) != HAL_OK) {
+        sensor_ok = 0U;
+        return 0;
+    }
 
+    raw = (uint16_t)(((uint16_t)data[0] << 8) | data[1]) & 0x0FFFU;
+    raw_angle = (float)raw / 4095.0f * _2PI;
+
+    if (encoder_initialized == 0U) {
+        encoder_initialized = 1U;
+        turn_count = 0;
+        last_raw_angle = raw_angle;
+    } else {
+        delta = raw_angle - last_raw_angle;
         if (delta > _PI) {
             turn_count--;
         } else if (delta < -_PI) {
@@ -46,129 +94,222 @@ float readEncoderAngle(void)
         }
         last_raw_angle = raw_angle;
     }
-    return turn_count * _2PI + last_raw_angle;
+
+    current_angle = (float)turn_count * _2PI + last_raw_angle;
+    *angle = current_angle;
+    sensor_ok = 1U;
+    return 1;
 }
 
-void calibrateEncoder(void)
+static int start_pwm_outputs(void)
 {
-    printf("Starting Calibration...\r\n");
-    float test_voltage = 3.0f; 
-    float test_angle = 1.5708f; 
-    
-    float dc_a = 0.5f + 0.5f * test_voltage * sinf(test_angle) / VOLT_LIMIT;
-    float dc_b = 0.5f + 0.5f * test_voltage * sinf(test_angle + 2.0944f) / VOLT_LIMIT;
-    float dc_c = 0.5f + 0.5f * test_voltage * sinf(test_angle + 4.1888f) / VOLT_LIMIT;
+    set_compare_raw(0U, 0U, 0U);
+    __HAL_TIM_MOE_DISABLE(&htim8);
 
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_1, (uint32_t)(PWM_PERIOD * dc_a));
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, (uint32_t)(PWM_PERIOD * dc_b));
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_3, (uint32_t)(PWM_PERIOD * dc_c));
+    if (HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1) != HAL_OK ||
+        HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_1) != HAL_OK ||
+        HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2) != HAL_OK ||
+        HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_2) != HAL_OK ||
+        HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_3) != HAL_OK ||
+        HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_3) != HAL_OK) {
+        foc_stop();
+        return 0;
+    }
 
-    HAL_Delay(1500); 
-
-    float mech_zero = readEncoderAngle();
-
-    zero_elec_offset = fmodf(mech_zero * POLE_PAIRS - 1.5708f, _2PI); 
-	if(zero_elec_offset < 0) zero_elec_offset += _2PI;
-
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_1, 0);
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, 0);
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_3, 0);
-    
-    printf("Calibration Done! Offset: %.2f rad\r\n", zero_elec_offset);
+    pwm_started = 1U;
+    return 1;
 }
 
-float readEncoderVelocity(float current_angle) 
+int foc_prepare(void)
 {
+    float angle;
 
-    float delta_angle = current_angle - last_angle;
+    foc_stop();
+    encoder_initialized = 0U;
+    sensor_ok = 0U;
+    turn_count = 0;
+    last_raw_angle = 0.0f;
+    current_angle = 0.0f;
+    last_angle = 0.0f;
+    velocity_filtered = 0.0f;
+    integral = 0.0f;
 
-    velocity_raw = delta_angle * 1000.0f / LOOP_PERIOD_MS;
-    velocity_filtered = LPF_ALPHA * velocity_raw + (1.0f - LPF_ALPHA) * velocity_filtered;
+    if (!read_encoder_sample(&angle)) {
+        return 0;
+    }
 
-    last_angle = current_angle;
-    return velocity_filtered;
+    last_angle = angle;
+    return 1;
 }
 
-void setTorque(float torque, float mech_angle)
+int foc_start_alignment(void)
+{
+    float dc_a;
+    float dc_b;
+    float dc_c;
+
+    if (sensor_ok == 0U || !start_pwm_outputs()) {
+        return 0;
+    }
+
+    dc_a = 0.5f + 0.5f * ALIGN_VOLTAGE * sinf(ALIGN_ANGLE) / VOLT_LIMIT;
+    dc_b = 0.5f + 0.5f * ALIGN_VOLTAGE * sinf(ALIGN_ANGLE + 2.0944f) / VOLT_LIMIT;
+    dc_c = 0.5f + 0.5f * ALIGN_VOLTAGE * sinf(ALIGN_ANGLE + 4.1888f) / VOLT_LIMIT;
+    set_pwm_duty(dc_a, dc_b, dc_c);
+
+    alignment_started_at = HAL_GetTick();
+    alignment_active = 1U;
+    __HAL_TIM_MOE_ENABLE(&htim8);
+    return 1;
+}
+
+int foc_poll_alignment(void)
+{
+    float mech_zero;
+
+    if (alignment_active == 0U) {
+        return -1;
+    }
+
+    if ((HAL_GetTick() - alignment_started_at) < ALIGN_TIME_MS) {
+        return 0;
+    }
+
+    if (!read_encoder_sample(&mech_zero)) {
+        foc_stop();
+        return -1;
+    }
+
+    zero_elec_offset = fmodf(mech_zero * (float)POLE_PAIRS - ALIGN_ANGLE, _2PI);
+    if (zero_elec_offset < 0.0f) {
+        zero_elec_offset += _2PI;
+    }
+
+    set_compare_raw(0U, 0U, 0U);
+    pwm_percent = 0.0f;
+    alignment_active = 0U;
+    last_angle = mech_zero;
+    velocity_filtered = 0.0f;
+    integral = 0.0f;
+    return 1;
+}
+
+void foc_stop(void)
+{
+    __HAL_TIM_MOE_DISABLE(&htim8);
+    set_compare_raw(0U, 0U, 0U);
+
+    if (pwm_started != 0U) {
+        (void)HAL_TIM_PWM_Stop(&htim8, TIM_CHANNEL_1);
+        (void)HAL_TIMEx_PWMN_Stop(&htim8, TIM_CHANNEL_1);
+        (void)HAL_TIM_PWM_Stop(&htim8, TIM_CHANNEL_2);
+        (void)HAL_TIMEx_PWMN_Stop(&htim8, TIM_CHANNEL_2);
+        (void)HAL_TIM_PWM_Stop(&htim8, TIM_CHANNEL_3);
+        (void)HAL_TIMEx_PWMN_Stop(&htim8, TIM_CHANNEL_3);
+    }
+
+    pwm_started = 0U;
+    alignment_active = 0U;
+    pwm_percent = 0.0f;
+    integral = 0.0f;
+    velocity_filtered = 0.0f;
+}
+
+static void set_torque(float torque, float mech_angle)
 {
     float voltage = torque * 2.0f;
-    
+    float elec_angle;
+    float torque_angle;
+    float dc_a;
+    float dc_b;
+    float dc_c;
+
     mech_angle = fmodf(mech_angle, _2PI);
-    if(mech_angle < 0) mech_angle += _2PI;
+    if (mech_angle < 0.0f) {
+        mech_angle += _2PI;
+    }
 
-    float elec_angle = mech_angle * POLE_PAIRS - zero_elec_offset;
+    elec_angle = mech_angle * (float)POLE_PAIRS - zero_elec_offset;
+    torque_angle = fmodf(elec_angle + ALIGN_ANGLE, _2PI);
+    if (torque_angle < 0.0f) {
+        torque_angle += _2PI;
+    }
 
-    float torque_angle = elec_angle + 1.5708f;
+    if (voltage > VOLT_LIMIT) {
+        voltage = VOLT_LIMIT;
+    }
+    if (voltage < -VOLT_LIMIT) {
+        voltage = -VOLT_LIMIT;
+    }
 
-    torque_angle = fmodf(torque_angle, _2PI);
-    if(torque_angle < 0) torque_angle += _2PI;
-
-    if(voltage > VOLT_LIMIT) voltage = VOLT_LIMIT;
-    if(voltage < -VOLT_LIMIT) voltage = -VOLT_LIMIT;
-
-    float dc_a = 0.5f + 0.5f * voltage * sinf(torque_angle) / VOLT_LIMIT;
-    float dc_b = 0.5f + 0.5f * voltage * sinf(torque_angle + 2.0944f) / VOLT_LIMIT;
-    float dc_c = 0.5f + 0.5f * voltage * sinf(torque_angle + 4.1888f) / VOLT_LIMIT;
-
-    dc_a = (dc_a>1.0f)?1.0f:(dc_a<0.0f)?0.0f:dc_a;
-    dc_b = (dc_b>1.0f)?1.0f:(dc_b<0.0f)?0.0f:dc_b;
-    dc_c = (dc_c>1.0f)?1.0f:(dc_c<0.0f)?0.0f:dc_c;
-
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_1, (uint32_t)(PWM_PERIOD * dc_a));
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, (uint32_t)(PWM_PERIOD * dc_b));
-    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_3, (uint32_t)(PWM_PERIOD * dc_c));
-}
-
-void initMotor(void)
-{
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1);
-    HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2);
-    HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_3);
-    HAL_TIMEx_PWMN_Start(&htim8, TIM_CHANNEL_3);
-    __HAL_TIM_MOE_ENABLE(&htim8);
-    printf("Motor Init Done\r\n");
-}
-
-void my_foc_init(void)
-{
-    initMotor();
-    HAL_Delay (500);
-    calibrateEncoder(); 
-    printf("Motor Init Done\r\n");
+    dc_a = 0.5f + 0.5f * voltage * sinf(torque_angle) / VOLT_LIMIT;
+    dc_b = 0.5f + 0.5f * voltage * sinf(torque_angle + 2.0944f) / VOLT_LIMIT;
+    dc_c = 0.5f + 0.5f * voltage * sinf(torque_angle + 4.1888f) / VOLT_LIMIT;
+    set_pwm_duty(dc_a, dc_b, dc_c);
 }
 
 float velocityLoop(float target_velocity)
 {
-    float current_angle = readEncoderAngle(); 
-    float current_velocity = readEncoderVelocity(current_angle); // ??????
+    float angle;
+    float delta_angle;
+    float velocity_raw;
+    float error;
+    float p_term;
+    float torque;
 
-    float error = target_velocity - current_velocity;
-
-	if(error > -1.5f && error < 1.5f) {
-	error = 0.0f; 
-	}
-	float p_term= VELOCITY_KP * error;
-	
-    integral += VELOCITY_KI * error * (LOOP_PERIOD_MS / 1000.0f);
-    if(integral > INTEGRAL_LIMIT) integral = INTEGRAL_LIMIT;
-    if(integral < -INTEGRAL_LIMIT) integral = -INTEGRAL_LIMIT;
-    
-    float torque = p_term + integral;
-
-    if (torque > 3.0f) torque = 3.0f; 
-    if (torque < -3.0f) torque = -3.0f;
-
-    static int cnt = 0;
-    if (++cnt >= 100) {
-        printf("T_Vel:%.1f C_Vel:%.1f Torq:%.2f\r\n", target_velocity, current_velocity, torque);
-        cnt = 0;
+    if (!read_encoder_sample(&angle)) {
+        foc_stop();
+        return 0.0f;
     }
-	
-	debug_velocity = current_velocity;
-    debug_torque = torque;
-	
-    setTorque(torque, current_angle);
+
+    delta_angle = angle - last_angle;
+    velocity_raw = delta_angle * 1000.0f / (float)LOOP_PERIOD_MS;
+    velocity_filtered = LPF_ALPHA * velocity_raw
+                      + (1.0f - LPF_ALPHA) * velocity_filtered;
+    last_angle = angle;
+
+    error = target_velocity - velocity_filtered;
+    if (error > -1.5f && error < 1.5f) {
+        error = 0.0f;
+    }
+
+    p_term = VELOCITY_KP * error;
+    integral += VELOCITY_KI * error * ((float)LOOP_PERIOD_MS / 1000.0f);
+    if (integral > INTEGRAL_LIMIT) {
+        integral = INTEGRAL_LIMIT;
+    }
+    if (integral < -INTEGRAL_LIMIT) {
+        integral = -INTEGRAL_LIMIT;
+    }
+
+    torque = p_term + integral;
+    if (torque > 3.0f) {
+        torque = 3.0f;
+    }
+    if (torque < -3.0f) {
+        torque = -3.0f;
+    }
+
+    set_torque(torque, angle);
     return torque;
+}
+
+float foc_get_angle(void)
+{
+    return current_angle;
+}
+
+float foc_get_velocity(void)
+{
+    return velocity_filtered;
+}
+
+float foc_get_pwm_percent(void)
+{
+    return pwm_percent;
+}
+
+int foc_sensor_ok(void)
+{
+    return sensor_ok != 0U;
 }

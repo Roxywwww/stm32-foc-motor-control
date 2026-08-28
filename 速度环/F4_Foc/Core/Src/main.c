@@ -22,16 +22,38 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "my_foc_bridge.h"  
-#include <stdio.h>  
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum
+{
+  MOTOR_STATE_STOPPED = 0,
+  MOTOR_STATE_STARTING,
+  MOTOR_STATE_RUNNING,
+  MOTOR_STATE_ERROR
+} MotorState;
+
+typedef enum
+{
+  MOTOR_ERROR_NONE = 0,
+  MOTOR_ERROR_ENCODER = 1,
+  MOTOR_ERROR_PWM_START = 2,
+  MOTOR_ERROR_UART_OVERFLOW = 3,
+  MOTOR_ERROR_BAD_COMMAND = 4,
+  MOTOR_ERROR_BAD_TARGET = 5
+} MotorError;
 
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define UART_RX_RING_SIZE       128U
+#define UART_COMMAND_SIZE        64U
+#define TARGET_SPEED_LIMIT      100.0f
 
 /* USER CODE END PD */
 
@@ -48,6 +70,18 @@ TIM_HandleTypeDef htim8;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
+static volatile uint8_t uart_rx_byte = 0U;
+static volatile uint8_t uart_rx_ring[UART_RX_RING_SIZE];
+static volatile uint16_t uart_rx_head = 0U;
+static volatile uint16_t uart_rx_tail = 0U;
+static volatile uint8_t uart_rx_overflow = 0U;
+static char uart_command[UART_COMMAND_SIZE];
+static uint16_t uart_command_length = 0U;
+
+static MotorState motor_state = MOTOR_STATE_STOPPED;
+static MotorError motor_error = MOTOR_ERROR_NONE;
+static float target_speed = 0.0f;
+static uint32_t next_control_tick = 0U;
 
 /* USER CODE END PV */
 
@@ -58,16 +92,215 @@ static void MX_I2C1_Init(void);
 static void MX_TIM8_Init(void);
 static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
+static void Serial_StartReceive(void);
+static void Serial_Service(void);
+static void Process_Command(char *command);
+static const char *Motor_StateName(MotorState state);
+static void Motor_StopCommand(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-#include "stdio.h"
 int fputc(int ch, FILE *f)
 {
     HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 100);
     return ch;
+}
+
+static const char *Motor_StateName(MotorState state)
+{
+  switch (state)
+  {
+    case MOTOR_STATE_STARTING:
+      return "STARTING";
+    case MOTOR_STATE_RUNNING:
+      return "RUNNING";
+    case MOTOR_STATE_ERROR:
+      return "ERROR";
+    case MOTOR_STATE_STOPPED:
+    default:
+      return "STOPPED";
+  }
+}
+
+static void Motor_StopCommand(void)
+{
+  foc_stop();
+  target_speed = 0.0f;
+  motor_error = MOTOR_ERROR_NONE;
+  motor_state = MOTOR_STATE_STOPPED;
+}
+
+static void Serial_StartReceive(void)
+{
+  HAL_NVIC_SetPriority(USART1_IRQn, 5U, 0U);
+  HAL_NVIC_EnableIRQ(USART1_IRQn);
+  if (HAL_UART_Receive_IT(&huart1, (uint8_t *)&uart_rx_byte, 1U) != HAL_OK)
+  {
+    motor_error = MOTOR_ERROR_UART_OVERFLOW;
+  }
+}
+
+static void Process_Command(char *command)
+{
+  char *argument;
+  char *end;
+  size_t length;
+  float value;
+  int number_present;
+
+  while (*command == ' ' || *command == '\t')
+  {
+    command++;
+  }
+
+  length = strlen(command);
+  while (length > 0U && (command[length - 1U] == ' ' || command[length - 1U] == '\t'))
+  {
+    command[--length] = '\0';
+  }
+
+  if (strcmp(command, "START") == 0)
+  {
+    if (motor_state == MOTOR_STATE_STARTING || motor_state == MOTOR_STATE_RUNNING)
+    {
+      printf("ERR BUSY STATE=%s\r\n", Motor_StateName(motor_state));
+      return;
+    }
+
+    motor_error = MOTOR_ERROR_NONE;
+    if (!foc_prepare())
+    {
+      foc_stop();
+      target_speed = 0.0f;
+      motor_error = MOTOR_ERROR_ENCODER;
+      motor_state = MOTOR_STATE_ERROR;
+      printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
+      return;
+    }
+
+    if (!foc_start_alignment())
+    {
+      foc_stop();
+      target_speed = 0.0f;
+      motor_error = MOTOR_ERROR_PWM_START;
+      motor_state = MOTOR_STATE_ERROR;
+      printf("ERR PWM_START CODE=%u\r\n", (unsigned int)motor_error);
+      return;
+    }
+
+    motor_state = MOTOR_STATE_STARTING;
+    printf("OK STARTING\r\n");
+    return;
+  }
+
+  if (strcmp(command, "STOP") == 0)
+  {
+    Motor_StopCommand();
+    printf("OK STOPPED\r\n");
+    return;
+  }
+
+  if (strcmp(command, "STATUS") == 0)
+  {
+    printf("STATUS STATE=%s TARGET=%.2f SPEED=%.2f ANGLE=%.3f PWM=%.1f ERROR=%u\r\n",
+           Motor_StateName(motor_state), target_speed, foc_get_velocity(),
+           foc_get_angle(), foc_get_pwm_percent(), (unsigned int)motor_error);
+    return;
+  }
+
+  if (strncmp(command, "TARGET", 6U) == 0 &&
+      (command[6] == ' ' || command[6] == '\t'))
+  {
+    argument = &command[7];
+    while (*argument == ' ' || *argument == '\t')
+    {
+      argument++;
+    }
+
+    value = strtof(argument, &end);
+    number_present = (argument != end);
+    while (*end == ' ' || *end == '\t')
+    {
+      end++;
+    }
+
+    if (!number_present || *end != '\0' || value != value ||
+        value > TARGET_SPEED_LIMIT || value < -TARGET_SPEED_LIMIT)
+    {
+      motor_error = MOTOR_ERROR_BAD_TARGET;
+      printf("ERR BAD_TARGET RANGE=-%.1f..%.1f CODE=%u\r\n",
+             TARGET_SPEED_LIMIT, TARGET_SPEED_LIMIT, (unsigned int)motor_error);
+      return;
+    }
+
+    target_speed = value;
+    motor_error = MOTOR_ERROR_NONE;
+    printf("OK TARGET=%.2f\r\n", target_speed);
+    return;
+  }
+
+  motor_error = MOTOR_ERROR_BAD_COMMAND;
+  printf("ERR BAD_COMMAND CODE=%u\r\n", (unsigned int)motor_error);
+}
+
+static void Serial_Service(void)
+{
+  uint8_t value;
+
+  if (uart_rx_overflow != 0U)
+  {
+    uart_rx_overflow = 0U;
+    uart_command_length = 0U;
+    motor_error = MOTOR_ERROR_UART_OVERFLOW;
+    printf("ERR UART_OVERFLOW CODE=%u\r\n", (unsigned int)motor_error);
+  }
+
+  while (uart_rx_tail != uart_rx_head)
+  {
+    value = uart_rx_ring[uart_rx_tail];
+    uart_rx_tail = (uint16_t)((uart_rx_tail + 1U) % UART_RX_RING_SIZE);
+
+    if (value == '\r')
+    {
+      continue;
+    }
+
+    if (value == '\n')
+    {
+      if (uart_command_length > 0U)
+      {
+        uart_command[uart_command_length] = '\0';
+        Process_Command(uart_command);
+        uart_command_length = 0U;
+      }
+      continue;
+    }
+
+    if (value == 0x08U || value == 0x7FU)
+    {
+      if (uart_command_length > 0U)
+      {
+        uart_command_length--;
+      }
+      continue;
+    }
+
+    if (value >= 0x20U && value <= 0x7EU)
+    {
+      if (uart_command_length < (UART_COMMAND_SIZE - 1U))
+      {
+        uart_command[uart_command_length++] = (char)value;
+      }
+      else
+      {
+        uart_command_length = 0U;
+        motor_error = MOTOR_ERROR_BAD_COMMAND;
+        printf("ERR COMMAND_TOO_LONG CODE=%u\r\n", (unsigned int)motor_error);
+      }
+    }
+  }
 }
 /* USER CODE END 0 */
 
@@ -103,12 +336,15 @@ int main(void)
   MX_TIM8_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  printf("System Booting... You have 3 seconds to open Serial Port!\r\n");
-  HAL_Delay(3000); 
-  printf("3 seconds passed, Initializing Motor now...\r\n");
-  
-  my_foc_init();          
-  float target_speed = 30.0f;
+  Motor_StopCommand();
+  if (!foc_prepare())
+  {
+    motor_error = MOTOR_ERROR_ENCODER;
+  }
+  foc_stop();
+  Serial_StartReceive();
+  printf("READY STATE=STOPPED TARGET=0.00 PWM=0 ERROR=%u\r\n",
+         (unsigned int)motor_error);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -118,9 +354,51 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	uint32_t tick_start = HAL_GetTick();
-	velocityLoop(target_speed);
-	while((HAL_GetTick() - tick_start) < LOOP_PERIOD_MS) {}
+    uint32_t now;
+    int alignment_result;
+
+    Serial_Service();
+    now = HAL_GetTick();
+
+    if (motor_state == MOTOR_STATE_STARTING)
+    {
+      alignment_result = foc_poll_alignment();
+      if (alignment_result > 0)
+      {
+        motor_state = MOTOR_STATE_RUNNING;
+        motor_error = MOTOR_ERROR_NONE;
+        next_control_tick = now;
+        printf("OK STARTED TARGET=%.2f\r\n", target_speed);
+      }
+      else if (alignment_result < 0)
+      {
+        foc_stop();
+        target_speed = 0.0f;
+        motor_error = MOTOR_ERROR_ENCODER;
+        motor_state = MOTOR_STATE_ERROR;
+        printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
+      }
+    }
+
+    if (motor_state == MOTOR_STATE_RUNNING &&
+        (int32_t)(now - next_control_tick) >= 0)
+    {
+      next_control_tick += LOOP_PERIOD_MS;
+      if ((int32_t)(now - next_control_tick) > (int32_t)(10U * LOOP_PERIOD_MS))
+      {
+        next_control_tick = now + LOOP_PERIOD_MS;
+      }
+
+      (void)velocityLoop(target_speed);
+      if (!foc_sensor_ok())
+      {
+        foc_stop();
+        target_speed = 0.0f;
+        motor_error = MOTOR_ERROR_ENCODER;
+        motor_state = MOTOR_STATE_ERROR;
+        printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
+      }
+    }
   /* USER CODE END 3 */
 }
 }
@@ -344,6 +622,35 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  uint16_t next_head;
+
+  if (huart->Instance == USART1)
+  {
+    next_head = (uint16_t)((uart_rx_head + 1U) % UART_RX_RING_SIZE);
+    if (next_head != uart_rx_tail)
+    {
+      uart_rx_ring[uart_rx_head] = uart_rx_byte;
+      uart_rx_head = next_head;
+    }
+    else
+    {
+      uart_rx_overflow = 1U;
+    }
+
+    (void)HAL_UART_Receive_IT(&huart1, (uint8_t *)&uart_rx_byte, 1U);
+  }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    uart_rx_overflow = 1U;
+    (void)HAL_UART_Receive_IT(&huart1, (uint8_t *)&uart_rx_byte, 1U);
+  }
+}
 
 /* USER CODE END 4 */
 
