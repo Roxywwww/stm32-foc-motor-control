@@ -1,0 +1,31 @@
+# Keil build directories
+**/MDK-ARM/Objects/
+**/MDK-ARM/Listings/
+
+# Keil generated build artifacts (keep project, startup and linker .sct files)
+**/MDK-ARM/**/*.o
+**/MDK-ARM/**/*.d
+**/MDK-ARM/**/*.crf
+**/MDK-ARM/**/*.axf
+**/MDK-ARM/**/*.elf
+**/MDK-ARM/**/*.hex
+**/MDK-ARM/**/*.bin
+**/MDK-ARM/**/*.map
+**/MDK-ARM/**/*.lnp
+**/MDK-ARM/**/*.dep
+**/MDK-ARM/**/*.lst
+**/MDK-ARM/**/*.htm
+**/MDK-ARM/**/*.iex
+**/MDK-ARM/**/*.Bak
+
+# Keil per-user/session files
+**/MDK-ARM/*.uvoptx
+**/MDK-ARM/*.uvguix.*
+
+# Common desktop temporary files
+Thumbs.db
+Desktop.ini
+*.tmp
+*.temp
+*.bak
+~$*
