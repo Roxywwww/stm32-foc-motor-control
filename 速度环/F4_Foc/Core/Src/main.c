@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "my_foc_bridge.h"  
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +53,8 @@ typedef enum
   MOTOR_ERROR_UART_OVERFLOW = 3,
   MOTOR_ERROR_BAD_COMMAND = 4,
   MOTOR_ERROR_BAD_TARGET = 5,
-  MOTOR_ERROR_BAD_MODE = 6
+  MOTOR_ERROR_BAD_MODE = 6,
+  MOTOR_ERROR_COMM_TIMEOUT = 7
 } MotorError;
 
 /* USER CODE END PTD */
@@ -63,6 +65,9 @@ typedef enum
 #define UART_COMMAND_SIZE        64U
 #define TARGET_SPEED_LIMIT      100.0f
 #define ANGLE_FULL_TURN           6.283185307f
+#define COMM_WATCHDOG_TIMEOUT_MS 500U
+#define LED0_GPIO_PORT            GPIOF
+#define LED0_GPIO_PIN             GPIO_PIN_9
 
 /* USER CODE END PD */
 
@@ -92,6 +97,8 @@ static MotorMode motor_mode = MOTOR_MODE_SPEED;
 static MotorError motor_error = MOTOR_ERROR_NONE;
 static float target_value = 0.0f;
 static uint32_t next_control_tick = 0U;
+static uint32_t last_control_activity_tick = 0U;
+static uint32_t last_heartbeat_sequence = 0U;
 
 /* USER CODE END PV */
 
@@ -109,6 +116,8 @@ static const char *Motor_StateName(MotorState state);
 static const char *Motor_ModeName(MotorMode mode);
 static float Normalize_AngleTarget(float angle);
 static void Motor_StopCommand(void);
+static void Motor_CommunicationTimeout(void);
+static void Control_WatchdogRefresh(void);
 
 /* USER CODE END PFP */
 
@@ -151,11 +160,24 @@ static float Normalize_AngleTarget(float angle)
   return angle;
 }
 
+static void Control_WatchdogRefresh(void)
+{
+  last_control_activity_tick = HAL_GetTick();
+}
+
 static void Motor_StopCommand(void)
 {
   foc_stop();
   target_value = 0.0f;
   motor_error = MOTOR_ERROR_NONE;
+  motor_state = MOTOR_STATE_STOPPED;
+}
+
+static void Motor_CommunicationTimeout(void)
+{
+  foc_stop();
+  target_value = 0.0f;
+  motor_error = MOTOR_ERROR_COMM_TIMEOUT;
   motor_state = MOTOR_STATE_STOPPED;
 }
 
@@ -175,6 +197,7 @@ static void Process_Command(char *command)
   char *end;
   size_t length;
   float value;
+  unsigned long sequence_value;
   int number_present;
 
   while (*command == ' ' || *command == '\t')
@@ -186,6 +209,57 @@ static void Process_Command(char *command)
   while (length > 0U && (command[length - 1U] == ' ' || command[length - 1U] == '\t'))
   {
     command[--length] = '\0';
+  }
+
+  if (strcmp(command, "PING") == 0)
+  {
+    printf("PONG\r\n");
+    return;
+  }
+
+  if (strcmp(command, "LED ON") == 0)
+  {
+    HAL_GPIO_WritePin(LED0_GPIO_PORT, LED0_GPIO_PIN, GPIO_PIN_RESET);
+    printf("OK LED ON\r\n");
+    return;
+  }
+
+  if (strcmp(command, "LED OFF") == 0)
+  {
+    HAL_GPIO_WritePin(LED0_GPIO_PORT, LED0_GPIO_PIN, GPIO_PIN_SET);
+    printf("OK LED OFF\r\n");
+    return;
+  }
+
+  if (strncmp(command, "HEARTBEAT", 9U) == 0 &&
+      (command[9] == ' ' || command[9] == '\t'))
+  {
+    argument = &command[10];
+    while (*argument == ' ' || *argument == '\t')
+    {
+      argument++;
+    }
+
+    errno = 0;
+    sequence_value = strtoul(argument, &end, 10);
+    number_present = (argument != end && *argument >= '0' && *argument <= '9');
+    while (*end == ' ' || *end == '\t')
+    {
+      end++;
+    }
+
+    if (!number_present || *end != '\0' || errno == ERANGE)
+    {
+      motor_error = MOTOR_ERROR_BAD_COMMAND;
+      printf("ERR BAD_HEARTBEAT CODE=%u\r\n", (unsigned int)motor_error);
+      return;
+    }
+
+    last_heartbeat_sequence = (uint32_t)sequence_value;
+    Control_WatchdogRefresh();
+    printf("ACK HEARTBEAT %lu\r\n",
+           (unsigned long)last_heartbeat_sequence);
+    return;
   }
 
   if (strncmp(command, "MODE", 4U) == 0 &&
@@ -221,6 +295,7 @@ static void Process_Command(char *command)
 
     target_value = 0.0f;
     motor_error = MOTOR_ERROR_NONE;
+    Control_WatchdogRefresh();
     printf("OK MODE=%s TARGET=0.000\r\n", Motor_ModeName(motor_mode));
     return;
   }
@@ -255,6 +330,7 @@ static void Process_Command(char *command)
     }
 
     motor_state = MOTOR_STATE_STARTING;
+    Control_WatchdogRefresh();
     printf("OK STARTING MODE=%s\r\n", Motor_ModeName(motor_mode));
     return;
   }
@@ -262,6 +338,7 @@ static void Process_Command(char *command)
   if (strcmp(command, "STOP") == 0)
   {
     Motor_StopCommand();
+    Control_WatchdogRefresh();
     printf("OK STOPPED\r\n");
     return;
   }
@@ -313,6 +390,7 @@ static void Process_Command(char *command)
     target_value = (motor_mode == MOTOR_MODE_ANGLE) ?
                    Normalize_AngleTarget(value) : value;
     motor_error = MOTOR_ERROR_NONE;
+    Control_WatchdogRefresh();
     printf("OK TARGET=%.3f MODE=%s\r\n",
            target_value, Motor_ModeName(motor_mode));
     return;
@@ -445,6 +523,7 @@ int main(void)
         motor_state = MOTOR_STATE_RUNNING;
         motor_error = MOTOR_ERROR_NONE;
         next_control_tick = now;
+        last_control_activity_tick = now;
         printf("OK STARTED MODE=%s TARGET=%.3f\r\n",
                Motor_ModeName(motor_mode), target_value);
       }
@@ -456,6 +535,13 @@ int main(void)
         motor_state = MOTOR_STATE_ERROR;
         printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
       }
+    }
+
+    if (motor_state == MOTOR_STATE_RUNNING &&
+        (uint32_t)(now - last_control_activity_tick) > COMM_WATCHDOG_TIMEOUT_MS)
+    {
+      Motor_CommunicationTimeout();
+      printf("ERR COMM_TIMEOUT CODE=%u\r\n", (unsigned int)motor_error);
     }
 
     if (motor_state == MOTOR_STATE_RUNNING &&
@@ -694,6 +780,7 @@ static void MX_USART1_UART_Init(void)
 static void MX_GPIO_Init(void)
 {
 /* USER CODE BEGIN MX_GPIO_Init_1 */
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
 /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
@@ -703,6 +790,14 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
 /* USER CODE BEGIN MX_GPIO_Init_2 */
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  HAL_GPIO_WritePin(LED0_GPIO_PORT, LED0_GPIO_PIN, GPIO_PIN_SET);
+
+  GPIO_InitStruct.Pin = LED0_GPIO_PIN;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(LED0_GPIO_PORT, &GPIO_InitStruct);
 /* USER CODE END MX_GPIO_Init_2 */
 }
 
