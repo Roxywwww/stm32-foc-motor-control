@@ -15,6 +15,7 @@ float velocityLoop(float target_velocity);
 /* Status values used by the serial STATUS command. */
 float foc_get_angle(void);
 float foc_get_velocity(void);
+float foc_get_torque(void);
 float foc_get_pwm_percent(void);
 int foc_sensor_ok(void);
 

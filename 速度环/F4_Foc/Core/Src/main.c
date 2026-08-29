@@ -204,9 +204,10 @@ static void Process_Command(char *command)
 
   if (strcmp(command, "STATUS") == 0)
   {
-    printf("STATUS STATE=%s TARGET=%.2f SPEED=%.2f ANGLE=%.3f PWM=%.1f ERROR=%u\r\n",
+    printf("STATUS STATE=%s TARGET=%.2f SPEED=%.2f ANGLE=%.3f TORQUE=%.3f PWM=%.1f ERROR=%u\r\n",
            Motor_StateName(motor_state), target_speed, foc_get_velocity(),
-           foc_get_angle(), foc_get_pwm_percent(), (unsigned int)motor_error);
+           foc_get_angle(), foc_get_torque(), foc_get_pwm_percent(),
+           (unsigned int)motor_error);
     return;
   }
 

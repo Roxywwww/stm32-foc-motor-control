@@ -18,8 +18,11 @@ extern TIM_HandleTypeDef htim8;
 #define VELOCITY_KP         0.03f
 #define VELOCITY_KI         0.04f
 #define VELOCITY_LPF_TAU    0.010f
-#define INTEGRAL_LIMIT      1.5f
+#define INTEGRAL_LIMIT      2.2f
 #define TORQUE_LIMIT        3.0f
+#define FRICTION_FEEDFORWARD       0.28f
+#define FRICTION_TARGET_MAX       10.0f
+#define FRICTION_FADE_SPEED        8.0f
 
 static float last_angle = 0.0f;
 static float last_raw_angle = 0.0f;
@@ -28,6 +31,7 @@ static float velocity_filtered = 0.0f;
 static float integral = 0.0f;
 static float zero_elec_offset = 0.0f;
 static float pwm_percent = 0.0f;
+static float torque_command = 0.0f;
 static int32_t turn_count = 0;
 static uint32_t alignment_started_at = 0U;
 static uint8_t encoder_initialized = 0U;
@@ -60,6 +64,23 @@ static float get_control_period(void)
         period = (float)LOOP_PERIOD_MS / 1000.0f;
     }
     return period;
+}
+
+static float get_friction_feedforward(float target_velocity,
+                                      float measured_velocity)
+{
+    float target_magnitude = fabsf(target_velocity);
+    float speed_magnitude = fabsf(measured_velocity);
+    float compensation;
+
+    if (target_magnitude < 0.05f || target_magnitude > FRICTION_TARGET_MAX ||
+        speed_magnitude >= FRICTION_FADE_SPEED) {
+        return 0.0f;
+    }
+
+    compensation = FRICTION_FEEDFORWARD
+                 * (1.0f - speed_magnitude / FRICTION_FADE_SPEED);
+    return (target_velocity > 0.0f) ? compensation : -compensation;
 }
 
 static void set_compare_raw(uint32_t channel_1,
@@ -241,6 +262,7 @@ void foc_stop(void)
     pwm_started = 0U;
     alignment_active = 0U;
     pwm_percent = 0.0f;
+    torque_command = 0.0f;
     integral = 0.0f;
     velocity_filtered = 0.0f;
 }
@@ -287,6 +309,7 @@ float velocityLoop(float target_velocity)
     float velocity_raw;
     float error;
     float p_term;
+    float friction_feedforward;
     float integral_candidate;
     float unsaturated_torque;
     float torque;
@@ -306,6 +329,8 @@ float velocityLoop(float target_velocity)
 
     error = target_velocity - velocity_filtered;
     p_term = VELOCITY_KP * error;
+    friction_feedforward = get_friction_feedforward(target_velocity,
+                                                    velocity_filtered);
 
     integral_candidate = integral + VELOCITY_KI * error * control_period;
     if (integral_candidate > INTEGRAL_LIMIT) {
@@ -315,14 +340,14 @@ float velocityLoop(float target_velocity)
         integral_candidate = -INTEGRAL_LIMIT;
     }
 
-    unsaturated_torque = p_term + integral_candidate;
+    unsaturated_torque = p_term + integral_candidate + friction_feedforward;
     if ((unsaturated_torque < TORQUE_LIMIT && unsaturated_torque > -TORQUE_LIMIT) ||
         (unsaturated_torque >= TORQUE_LIMIT && error < 0.0f) ||
         (unsaturated_torque <= -TORQUE_LIMIT && error > 0.0f)) {
         integral = integral_candidate;
     }
 
-    torque = p_term + integral;
+    torque = p_term + integral + friction_feedforward;
     if (torque > TORQUE_LIMIT) {
         torque = TORQUE_LIMIT;
     }
@@ -330,6 +355,7 @@ float velocityLoop(float target_velocity)
         torque = -TORQUE_LIMIT;
     }
 
+    torque_command = torque;
     set_torque(torque, angle);
     return torque;
 }
@@ -342,6 +368,11 @@ float foc_get_angle(void)
 float foc_get_velocity(void)
 {
     return velocity_filtered;
+}
+
+float foc_get_torque(void)
+{
+    return torque_command;
 }
 
 float foc_get_pwm_percent(void)
