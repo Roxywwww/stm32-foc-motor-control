@@ -17,12 +17,20 @@ extern TIM_HandleTypeDef htim8;
 
 #define VELOCITY_KP         0.03f
 #define VELOCITY_KI         0.04f
+#define POSITION_VELOCITY_KP       0.05f
+#define POSITION_VELOCITY_KI       0.05f
 #define VELOCITY_LPF_TAU    0.010f
 #define INTEGRAL_LIMIT      2.2f
 #define TORQUE_LIMIT        3.0f
+#define POSITION_INTEGRAL_LIMIT    0.8f
+#define POSITION_TORQUE_LIMIT      1.5f
 #define FRICTION_FEEDFORWARD       0.28f
 #define FRICTION_TARGET_MAX       10.0f
 #define FRICTION_FADE_SPEED        8.0f
+#define POSITION_KP                4.0f
+#define POSITION_SPEED_LIMIT       6.0f
+#define POSITION_SPEED_SLEW       20.0f
+#define POSITION_TOLERANCE         0.02f
 
 static float last_angle = 0.0f;
 static float last_raw_angle = 0.0f;
@@ -32,6 +40,9 @@ static float integral = 0.0f;
 static float zero_elec_offset = 0.0f;
 static float pwm_percent = 0.0f;
 static float torque_command = 0.0f;
+static float velocity_target_command = 0.0f;
+static float position_error = 0.0f;
+static float last_position_error = 0.0f;
 static int32_t turn_count = 0;
 static uint32_t alignment_started_at = 0U;
 static uint8_t encoder_initialized = 0U;
@@ -263,6 +274,9 @@ void foc_stop(void)
     alignment_active = 0U;
     pwm_percent = 0.0f;
     torque_command = 0.0f;
+    velocity_target_command = 0.0f;
+    position_error = 0.0f;
+    last_position_error = 0.0f;
     integral = 0.0f;
     velocity_filtered = 0.0f;
 }
@@ -300,9 +314,11 @@ static void set_torque(float torque, float mech_angle)
     set_pwm_duty(dc_a, dc_b, dc_c);
 }
 
-float velocityLoop(float target_velocity)
+static float run_velocity_control(float target_velocity, float angle,
+                                  float velocity_kp, float velocity_ki,
+                                  float integral_limit, float torque_limit,
+                                  float target_slew_rate)
 {
-    float angle;
     float delta_angle;
     float control_period;
     float filter_alpha;
@@ -313,14 +329,23 @@ float velocityLoop(float target_velocity)
     float integral_candidate;
     float unsaturated_torque;
     float torque;
-
-    if (!read_encoder_sample(&angle)) {
-        foc_stop();
-        return 0.0f;
-    }
+    float target_delta;
+    float target_delta_limit;
 
     delta_angle = angle - last_angle;
     control_period = get_control_period();
+
+    if (target_slew_rate > 0.0f) {
+        target_delta = target_velocity - velocity_target_command;
+        target_delta_limit = target_slew_rate * control_period;
+        if (target_delta > target_delta_limit) {
+            target_velocity = velocity_target_command + target_delta_limit;
+        } else if (target_delta < -target_delta_limit) {
+            target_velocity = velocity_target_command - target_delta_limit;
+        }
+    }
+    velocity_target_command = target_velocity;
+
     velocity_raw = delta_angle / control_period;
     filter_alpha = control_period / (VELOCITY_LPF_TAU + control_period);
     velocity_filtered = filter_alpha * velocity_raw
@@ -328,31 +353,31 @@ float velocityLoop(float target_velocity)
     last_angle = angle;
 
     error = target_velocity - velocity_filtered;
-    p_term = VELOCITY_KP * error;
+    p_term = velocity_kp * error;
     friction_feedforward = get_friction_feedforward(target_velocity,
                                                     velocity_filtered);
 
-    integral_candidate = integral + VELOCITY_KI * error * control_period;
-    if (integral_candidate > INTEGRAL_LIMIT) {
-        integral_candidate = INTEGRAL_LIMIT;
+    integral_candidate = integral + velocity_ki * error * control_period;
+    if (integral_candidate > integral_limit) {
+        integral_candidate = integral_limit;
     }
-    if (integral_candidate < -INTEGRAL_LIMIT) {
-        integral_candidate = -INTEGRAL_LIMIT;
+    if (integral_candidate < -integral_limit) {
+        integral_candidate = -integral_limit;
     }
 
     unsaturated_torque = p_term + integral_candidate + friction_feedforward;
-    if ((unsaturated_torque < TORQUE_LIMIT && unsaturated_torque > -TORQUE_LIMIT) ||
-        (unsaturated_torque >= TORQUE_LIMIT && error < 0.0f) ||
-        (unsaturated_torque <= -TORQUE_LIMIT && error > 0.0f)) {
+    if ((unsaturated_torque < torque_limit && unsaturated_torque > -torque_limit) ||
+        (unsaturated_torque >= torque_limit && error < 0.0f) ||
+        (unsaturated_torque <= -torque_limit && error > 0.0f)) {
         integral = integral_candidate;
     }
 
     torque = p_term + integral + friction_feedforward;
-    if (torque > TORQUE_LIMIT) {
-        torque = TORQUE_LIMIT;
+    if (torque > torque_limit) {
+        torque = torque_limit;
     }
-    if (torque < -TORQUE_LIMIT) {
-        torque = -TORQUE_LIMIT;
+    if (torque < -torque_limit) {
+        torque = -torque_limit;
     }
 
     torque_command = torque;
@@ -360,9 +385,100 @@ float velocityLoop(float target_velocity)
     return torque;
 }
 
+float velocityLoop(float target_velocity)
+{
+    float angle;
+
+    if (!read_encoder_sample(&angle)) {
+        foc_stop();
+        return 0.0f;
+    }
+
+    position_error = 0.0f;
+    return run_velocity_control(target_velocity, angle,
+                                VELOCITY_KP, VELOCITY_KI,
+                                INTEGRAL_LIMIT, TORQUE_LIMIT, 0.0f);
+}
+
+float positionLoop(float target_angle)
+{
+    float angle;
+    float position;
+    float normalized_target;
+    float target_velocity;
+
+    if (!read_encoder_sample(&angle)) {
+        foc_stop();
+        return 0.0f;
+    }
+
+    position = fmodf(angle, _2PI);
+    if (position < 0.0f) {
+        position += _2PI;
+    }
+
+    normalized_target = fmodf(target_angle, _2PI);
+    if (normalized_target < 0.0f) {
+        normalized_target += _2PI;
+    }
+
+    position_error = normalized_target - position;
+    if (position_error > _PI) {
+        position_error -= _2PI;
+    } else if (position_error < -_PI) {
+        position_error += _2PI;
+    }
+
+    if ((position_error > POSITION_TOLERANCE &&
+         last_position_error < -POSITION_TOLERANCE) ||
+        (position_error < -POSITION_TOLERANCE &&
+         last_position_error > POSITION_TOLERANCE)) {
+        integral = 0.0f;
+    }
+    last_position_error = position_error;
+
+    if (fabsf(position_error) <= POSITION_TOLERANCE) {
+        target_velocity = 0.0f;
+    } else {
+        target_velocity = POSITION_KP * position_error;
+        if (target_velocity > POSITION_SPEED_LIMIT) {
+            target_velocity = POSITION_SPEED_LIMIT;
+        } else if (target_velocity < -POSITION_SPEED_LIMIT) {
+            target_velocity = -POSITION_SPEED_LIMIT;
+        }
+    }
+
+    return run_velocity_control(target_velocity, angle,
+                                POSITION_VELOCITY_KP,
+                                POSITION_VELOCITY_KI,
+                                POSITION_INTEGRAL_LIMIT,
+                                POSITION_TORQUE_LIMIT,
+                                POSITION_SPEED_SLEW);
+}
+
 float foc_get_angle(void)
 {
     return current_angle;
+}
+
+float foc_get_position(void)
+{
+    float position = fmodf(current_angle, _2PI);
+
+    if (position < 0.0f) {
+        position += _2PI;
+    }
+    return position;
+}
+
+float foc_get_position_error(void)
+{
+    return position_error;
+}
+
+float foc_get_velocity_target(void)
+{
+    return velocity_target_command;
 }
 
 float foc_get_velocity(void)

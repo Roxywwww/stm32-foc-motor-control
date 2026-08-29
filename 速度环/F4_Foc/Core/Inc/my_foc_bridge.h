@@ -9,11 +9,15 @@ int foc_start_alignment(void);
 int foc_poll_alignment(void);
 void foc_stop(void);
 
-/* Existing velocity controller, executed only while the application is RUNNING. */
+/* Controllers are executed only while the application is RUNNING. */
 float velocityLoop(float target_velocity);
+float positionLoop(float target_angle);
 
 /* Status values used by the serial STATUS command. */
 float foc_get_angle(void);
+float foc_get_position(void);
+float foc_get_position_error(void);
+float foc_get_velocity_target(void);
 float foc_get_velocity(void);
 float foc_get_torque(void);
 float foc_get_pwm_percent(void);

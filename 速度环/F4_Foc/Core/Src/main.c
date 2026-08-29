@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "my_foc_bridge.h"  
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,12 +40,19 @@ typedef enum
 
 typedef enum
 {
+  MOTOR_MODE_SPEED = 0,
+  MOTOR_MODE_ANGLE
+} MotorMode;
+
+typedef enum
+{
   MOTOR_ERROR_NONE = 0,
   MOTOR_ERROR_ENCODER = 1,
   MOTOR_ERROR_PWM_START = 2,
   MOTOR_ERROR_UART_OVERFLOW = 3,
   MOTOR_ERROR_BAD_COMMAND = 4,
-  MOTOR_ERROR_BAD_TARGET = 5
+  MOTOR_ERROR_BAD_TARGET = 5,
+  MOTOR_ERROR_BAD_MODE = 6
 } MotorError;
 
 /* USER CODE END PTD */
@@ -54,6 +62,7 @@ typedef enum
 #define UART_RX_RING_SIZE       128U
 #define UART_COMMAND_SIZE        64U
 #define TARGET_SPEED_LIMIT      100.0f
+#define ANGLE_FULL_TURN           6.283185307f
 
 /* USER CODE END PD */
 
@@ -79,8 +88,9 @@ static char uart_command[UART_COMMAND_SIZE];
 static uint16_t uart_command_length = 0U;
 
 static MotorState motor_state = MOTOR_STATE_STOPPED;
+static MotorMode motor_mode = MOTOR_MODE_SPEED;
 static MotorError motor_error = MOTOR_ERROR_NONE;
-static float target_speed = 0.0f;
+static float target_value = 0.0f;
 static uint32_t next_control_tick = 0U;
 
 /* USER CODE END PV */
@@ -96,6 +106,8 @@ static void Serial_StartReceive(void);
 static void Serial_Service(void);
 static void Process_Command(char *command);
 static const char *Motor_StateName(MotorState state);
+static const char *Motor_ModeName(MotorMode mode);
+static float Normalize_AngleTarget(float angle);
 static void Motor_StopCommand(void);
 
 /* USER CODE END PFP */
@@ -124,10 +136,25 @@ static const char *Motor_StateName(MotorState state)
   }
 }
 
+static const char *Motor_ModeName(MotorMode mode)
+{
+  return (mode == MOTOR_MODE_ANGLE) ? "ANGLE" : "SPEED";
+}
+
+static float Normalize_AngleTarget(float angle)
+{
+  angle = fmodf(angle, ANGLE_FULL_TURN);
+  if (angle < 0.0f)
+  {
+    angle += ANGLE_FULL_TURN;
+  }
+  return angle;
+}
+
 static void Motor_StopCommand(void)
 {
   foc_stop();
-  target_speed = 0.0f;
+  target_value = 0.0f;
   motor_error = MOTOR_ERROR_NONE;
   motor_state = MOTOR_STATE_STOPPED;
 }
@@ -161,6 +188,43 @@ static void Process_Command(char *command)
     command[--length] = '\0';
   }
 
+  if (strncmp(command, "MODE", 4U) == 0 &&
+      (command[4] == ' ' || command[4] == '\t'))
+  {
+    if (motor_state != MOTOR_STATE_STOPPED)
+    {
+      printf("ERR BUSY STATE=%s\r\n", Motor_StateName(motor_state));
+      return;
+    }
+
+    argument = &command[5];
+    while (*argument == ' ' || *argument == '\t')
+    {
+      argument++;
+    }
+
+    if (strcmp(argument, "SPEED") == 0)
+    {
+      motor_mode = MOTOR_MODE_SPEED;
+    }
+    else if (strcmp(argument, "ANGLE") == 0)
+    {
+      motor_mode = MOTOR_MODE_ANGLE;
+    }
+    else
+    {
+      motor_error = MOTOR_ERROR_BAD_MODE;
+      printf("ERR BAD_MODE OPTIONS=SPEED|ANGLE CODE=%u\r\n",
+             (unsigned int)motor_error);
+      return;
+    }
+
+    target_value = 0.0f;
+    motor_error = MOTOR_ERROR_NONE;
+    printf("OK MODE=%s TARGET=0.000\r\n", Motor_ModeName(motor_mode));
+    return;
+  }
+
   if (strcmp(command, "START") == 0)
   {
     if (motor_state == MOTOR_STATE_STARTING || motor_state == MOTOR_STATE_RUNNING)
@@ -173,7 +237,7 @@ static void Process_Command(char *command)
     if (!foc_prepare())
     {
       foc_stop();
-      target_speed = 0.0f;
+      target_value = 0.0f;
       motor_error = MOTOR_ERROR_ENCODER;
       motor_state = MOTOR_STATE_ERROR;
       printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
@@ -183,7 +247,7 @@ static void Process_Command(char *command)
     if (!foc_start_alignment())
     {
       foc_stop();
-      target_speed = 0.0f;
+      target_value = 0.0f;
       motor_error = MOTOR_ERROR_PWM_START;
       motor_state = MOTOR_STATE_ERROR;
       printf("ERR PWM_START CODE=%u\r\n", (unsigned int)motor_error);
@@ -191,7 +255,7 @@ static void Process_Command(char *command)
     }
 
     motor_state = MOTOR_STATE_STARTING;
-    printf("OK STARTING\r\n");
+    printf("OK STARTING MODE=%s\r\n", Motor_ModeName(motor_mode));
     return;
   }
 
@@ -204,9 +268,10 @@ static void Process_Command(char *command)
 
   if (strcmp(command, "STATUS") == 0)
   {
-    printf("STATUS STATE=%s TARGET=%.2f SPEED=%.2f ANGLE=%.3f TORQUE=%.3f PWM=%.1f ERROR=%u\r\n",
-           Motor_StateName(motor_state), target_speed, foc_get_velocity(),
-           foc_get_angle(), foc_get_torque(), foc_get_pwm_percent(),
+    printf("STATUS STATE=%s MODE=%s TARGET=%.3f SPEED_TARGET=%.2f SPEED=%.2f ANGLE=%.3f POSITION=%.3f POSITION_ERROR=%.3f TORQUE=%.3f PWM=%.1f ERROR=%u\r\n",
+           Motor_StateName(motor_state), Motor_ModeName(motor_mode), target_value,
+           foc_get_velocity_target(), foc_get_velocity(), foc_get_angle(),
+           foc_get_position(), foc_get_position_error(), foc_get_torque(), foc_get_pwm_percent(),
            (unsigned int)motor_error);
     return;
   }
@@ -227,18 +292,29 @@ static void Process_Command(char *command)
       end++;
     }
 
-    if (!number_present || *end != '\0' || value != value ||
-        value > TARGET_SPEED_LIMIT || value < -TARGET_SPEED_LIMIT)
+    if (!number_present || *end != '\0' || !isfinite(value))
     {
       motor_error = MOTOR_ERROR_BAD_TARGET;
-      printf("ERR BAD_TARGET RANGE=-%.1f..%.1f CODE=%u\r\n",
-             TARGET_SPEED_LIMIT, TARGET_SPEED_LIMIT, (unsigned int)motor_error);
+      printf("ERR BAD_TARGET MODE=%s EXPECT=FINITE CODE=%u\r\n",
+             Motor_ModeName(motor_mode), (unsigned int)motor_error);
       return;
     }
 
-    target_speed = value;
+    if (motor_mode == MOTOR_MODE_SPEED &&
+        (value > TARGET_SPEED_LIMIT || value < -TARGET_SPEED_LIMIT))
+    {
+      motor_error = MOTOR_ERROR_BAD_TARGET;
+      printf("ERR BAD_TARGET MODE=SPEED RANGE=-%.1f..%.1f CODE=%u\r\n",
+             TARGET_SPEED_LIMIT, TARGET_SPEED_LIMIT,
+             (unsigned int)motor_error);
+      return;
+    }
+
+    target_value = (motor_mode == MOTOR_MODE_ANGLE) ?
+                   Normalize_AngleTarget(value) : value;
     motor_error = MOTOR_ERROR_NONE;
-    printf("OK TARGET=%.2f\r\n", target_speed);
+    printf("OK TARGET=%.3f MODE=%s\r\n",
+           target_value, Motor_ModeName(motor_mode));
     return;
   }
 
@@ -344,7 +420,7 @@ int main(void)
   }
   foc_stop();
   Serial_StartReceive();
-  printf("READY STATE=STOPPED TARGET=0.00 PWM=0 ERROR=%u\r\n",
+  printf("READY STATE=STOPPED MODE=SPEED TARGET=0.000 PWM=0 ERROR=%u\r\n",
          (unsigned int)motor_error);
   /* USER CODE END 2 */
 
@@ -369,12 +445,13 @@ int main(void)
         motor_state = MOTOR_STATE_RUNNING;
         motor_error = MOTOR_ERROR_NONE;
         next_control_tick = now;
-        printf("OK STARTED TARGET=%.2f\r\n", target_speed);
+        printf("OK STARTED MODE=%s TARGET=%.3f\r\n",
+               Motor_ModeName(motor_mode), target_value);
       }
       else if (alignment_result < 0)
       {
         foc_stop();
-        target_speed = 0.0f;
+        target_value = 0.0f;
         motor_error = MOTOR_ERROR_ENCODER;
         motor_state = MOTOR_STATE_ERROR;
         printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
@@ -390,11 +467,18 @@ int main(void)
         next_control_tick = now + LOOP_PERIOD_MS;
       }
 
-      (void)velocityLoop(target_speed);
+      if (motor_mode == MOTOR_MODE_ANGLE)
+      {
+        (void)positionLoop(target_value);
+      }
+      else
+      {
+        (void)velocityLoop(target_value);
+      }
       if (!foc_sensor_ok())
       {
         foc_stop();
-        target_speed = 0.0f;
+        target_value = 0.0f;
         motor_error = MOTOR_ERROR_ENCODER;
         motor_state = MOTOR_STATE_ERROR;
         printf("ERR ENCODER CODE=%u\r\n", (unsigned int)motor_error);
